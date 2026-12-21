@@ -91,6 +91,18 @@ make_bom() {
       composer.json ) >&2
 }
 
+# mark_typo3_core <bomfile> — label the TYPO3 core and everything only the core pulls in.
+# Used for the classes that install a core next to an extension or library (resolve and
+# per-core locks), never for a site's own composer.lock: for a site the core is its own code.
+mark_typo3_core() {
+  local f="$1"
+  jq -f "$(dirname "$0")/sbom-mark-typo3-core.jq" "$f" > "$f.marked" \
+    || { rm -f "$f.marked"; log "ERROR: labelling TYPO3 core components failed for $f"; return 1; }
+  mv "$f.marked" "$f"
+  log "$(jq '[.components[] | select(any(.properties[]?; .name == "sbom:provided-by"))] | length' "$f")" \
+      "of $(jq '.components | length' "$f") components labelled as provided by the TYPO3 core"
+}
+
 emit() { # emit <file> <variant>
   sha256sum "$1" > "$1.sha256"
   printf '%s\t%s\n' "$1" "$2"
@@ -130,6 +142,7 @@ case "$CLASS" in
       variant="$(basename "$lockdir")"
       OUTFILE="$OUT/${SLUG}.${variant}.cdx.json"
       make_bom "$lockdir" "$OUTFILE" "$VERSION"
+      mark_typo3_core "$OUTFILE"
       emit "$OUTFILE" "$variant"
       found=1
     done
@@ -168,6 +181,7 @@ case "$CLASS" in
         composer update --no-interaction --no-progress --no-install -W --ignore-platform-reqs ) >&2
       OUTFILE="$OUT/${SLUG}.typo3-${major}.cdx.json"
       make_bom "$work" "$OUTFILE" "$VERSION"
+      mark_typo3_core "$OUTFILE"
       emit "$OUTFILE" "typo3-${major}"
       rm -rf "$work"
     done
@@ -182,6 +196,7 @@ case "$CLASS" in
       composer update --no-interaction --no-progress --no-install -W --ignore-platform-reqs ) >&2
     OUTFILE="$OUT/${SLUG}.cdx.json"
     make_bom "$work" "$OUTFILE" "$VERSION"
+    mark_typo3_core "$OUTFILE"
     emit "$OUTFILE" "default"
     rm -rf "$work"
     ;;
