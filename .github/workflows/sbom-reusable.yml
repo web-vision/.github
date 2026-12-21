@@ -37,6 +37,14 @@ on:
       # `gh workflow run … --ref v1.2.3` requires the workflow FILE to exist on that tag, which is
       # false for every release published before the workflow was added.
       target_ref:      { required: false, type: string, default: "" }
+      # Version branches that are still maintained besides the default branch, e.g. "5" or "2 3"
+      # (space or comma separated). GitHub runs a workflow only from the file in the pushed
+      # commit, and these branches do not carry sbom.yml - so neither pushes to them nor the
+      # release tags cut from them ever start a run. On the weekly schedule and on a manual run
+      # without target_ref, each listed branch and its newest release tag are therefore built
+      # from here as well. Which branches count as maintained is decided per repository (the
+      # README's support table); the list is kept in the caller's sbom.yml.
+      maintained_branches: { required: false, type: string, default: "" }
     secrets:
       DTRACK_API_KEY:  { required: true }
       DTRACK_API_URL:  { required: false }
@@ -49,8 +57,66 @@ permissions:
   contents: read          # default GITHUB_TOKEN is read-write in both orgs; narrow it explicitly.
 
 jobs:
-  sbom:
+  plan:
+    # Decide which refs this run builds: always the one it was triggered for (or target_ref), and
+    # on schedule / plain manual runs additionally every maintained branch plus its newest release.
     runs-on: ubuntu-24.04
+    outputs:
+      refs: ${{ steps.refs.outputs.refs }}
+    steps:
+      - name: "Checkout"
+        if: ${{ inputs.maintained_branches != '' }}
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: "Determine refs"
+        id: refs
+        env:
+          MAINTAINED: ${{ inputs.maintained_branches }}
+          TARGET_REF: ${{ inputs.target_ref }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          # "@trigger" stands for the ref the run was started for; an empty matrix value is
+          # avoided on purpose.
+          refs=('@trigger')
+          if [ -n "$MAINTAINED" ] && [ -z "$TARGET_REF" ] \
+             && { [ "$EVENT" = schedule ] || [ "$EVENT" = workflow_dispatch ]; }; then
+            for b in ${MAINTAINED//,/ }; do
+              if ! [[ "$b" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+                echo "::warning::maintained_branches: ignoring invalid branch name '$b'"; continue
+              fi
+              if ! git rev-parse -q --verify "refs/remotes/origin/$b" >/dev/null; then
+                echo "::warning::maintained branch '$b' does not exist - fix maintained_branches"
+                continue
+              fi
+              refs+=("$b")
+              # Newest release reachable from the branch; releases of newer majors cut from the
+              # default branch are not ancestors of it, so they cannot win here.
+              # Sort on the version without a leading "v", so v1.1.1 does not outrank 3.1.0.
+              tag="$(git tag --merged "refs/remotes/origin/$b" \
+                     | grep -E '^v?[0-9]+\.[0-9]+\.[0-9]+$' \
+                     | awk '{k=$0; sub(/^v/,"",k); print k"\t"$0}' \
+                     | sort -V -k1,1 | tail -1 | cut -f2 || true)"
+              if [ -n "$tag" ]; then refs+=("$tag"); else echo "no release tag on branch '$b'"; fi
+            done
+          fi
+          json="$(printf '%s\n' "${refs[@]}" | awk '!seen[$0]++' | jq -R . | jq -sc .)"
+          echo "refs to build: $json"
+          echo "refs=$json" >> "$GITHUB_OUTPUT"
+
+  sbom:
+    needs: plan
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      # Keep the load on Dependency-Track and the shared runners small.
+      max-parallel: 2
+      matrix:
+        ref: ${{ fromJSON(needs.plan.outputs.refs) }}
+    env:
+      # The ref this matrix job builds; empty means the ref the run was triggered for.
+      BUILD_REF: ${{ matrix.ref != '@trigger' && matrix.ref || inputs.target_ref }}
     steps:
       - name: "Check Dependency-Track configuration"
         # Fail before generating anything. Without this the job resolves dependencies, builds every
@@ -95,7 +161,7 @@ jobs:
       - name: "Checkout"
         uses: actions/checkout@v6
         with:
-          ref: ${{ inputs.target_ref || github.ref }}
+          ref: ${{ env.BUILD_REF || github.ref }}
           fetch-depth: 0
 
       - name: "Setup PHP"
@@ -191,7 +257,7 @@ jobs:
             && echo "url rewrite: active" || echo "url rewrite: NOT configured"
           [ -s "$COMPOSER_HOME/auth.json" ] \
             && echo "composer auth: present" || echo "composer auth: none"
-          TARGET_REF='${{ inputs.target_ref }}'
+          TARGET_REF="$BUILD_REF"
           chmod +x .sbom-tools/scripts/*.sh
           NAME='${{ inputs.project_name }}'
           [ -n "$NAME" ] || NAME="$(jq -r '.name // empty' composer.json 2>/dev/null || true)"
@@ -235,7 +301,7 @@ jobs:
           NAME='${{ steps.gen.outputs.name }}'
           DRY=''
           [ '${{ inputs.dry_run }}' = 'true' ] && DRY='--dry-run'
-          TARGET='${{ inputs.target_ref }}'
+          TARGET="$BUILD_REF"
           if [ -n "$TARGET" ]; then
             # An explicit target wins, and is reported verbatim: a rescan of v1.2.3 must land in the
             # v1.2.3 project version, not in the default branch's.
@@ -258,7 +324,10 @@ jobs:
           # document.
           DOCS="$(grep -c . sbom-manifest.tsv)"
           LATEST='--latest'
-          if [ "$DOCS" -gt 1 ]; then
+          if [ '${{ matrix.ref }}' != '@trigger' ]; then
+            # A maintained branch or its release must never take isLatest from the default branch.
+            LATEST=''
+          elif [ "$DOCS" -gt 1 ]; then
             LATEST=''
             echo "::notice::$DOCS documents produced (one per supported core); isLatest not set - "\
                  "there is no single latest among concurrent core variants."
@@ -303,7 +372,8 @@ jobs:
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sbom
+          # Matrix jobs need distinct artifact names; the first keeps the historical name.
+          name: ${{ strategy.job-index == 0 && 'sbom' || format('sbom-{0}', strategy.job-index) }}
           path: |
             sbom-output/
             bom-archive/
