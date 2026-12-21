@@ -279,6 +279,26 @@ jobs:
             echo "_Dry run — nothing was uploaded to Dependency-Track._" >> "$GITHUB_STEP_SUMMARY"
           fi
 
+      - name: "Deactivate superseded releases"
+        # Only the latest release of each major version stays actively monitored: older releases
+        # of the same major are deactivated and tagged `superseded` (see the script header for the
+        # rule). Runs after every upload, not only on tags - the rule is idempotent, and a rescan
+        # of an old release must not leave it active. Branch versions are never touched.
+        #
+        # A failure here must not fail the extension's pipeline: the BOMs are already uploaded,
+        # and a release left active is only extra noise. It is reported as a warning instead.
+        if: ${{ !inputs.dry_run }}
+        env:
+          DTRACK_API_URL: ${{ secrets.DTRACK_API_URL || inputs.dtrack_url }}
+          DTRACK_API_KEY: ${{ secrets.DTRACK_API_KEY }}
+        run: |
+          set -uo pipefail
+          if ! .sbom-tools/scripts/sbom-supersede.sh --project-name '${{ steps.gen.outputs.name }}'; then
+            echo "::warning::Could not deactivate all superseded releases in Dependency-Track;"\
+                 "see the log above. The API key needs PORTFOLIO_MANAGEMENT_UPDATE, and the tag"\
+                 "'superseded' must exist."
+          fi
+
       - name: "Store BOMs"
         uses: actions/upload-artifact@v4
         if: always()
